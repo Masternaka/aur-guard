@@ -4,8 +4,14 @@ Le réglage utilisateur `makepkgbin` de yay pointe vers `~/.local/bin/aur-guard`
 
 ## Utilisation
 
+Après le résumé, AUR Guard attend ta décision avant de lancer makepkg, même avec `--noconfirm`. Pour un risque faible, tape `o` ou `oui` puis Entrée pour continuer. Tape `n`, `non` ou appuie simplement sur Entrée pour annuler. Sans terminal interactif, toute demande de confirmation échoue.
+
+Le choix vaut pour cette recette pendant les étapes du même processus `/usr/bin/yay` (une heure maximum). Une nouvelle installation redemande ton accord, même si le rapport est encore valide. Les appels directs au script demandent confirmation à chaque fois. Seuls les paquets qui passent par ce script sont concernés.
+
+- Chaque nouvelle analyse affiche le verdict, le risque et le rapport complet dans le terminal. La couleur est facultative (`NO_COLOR=1`). Un nouveau verdict faible déclenche une notification de bureau avec un extrait du rapport. Les étapes suivantes de la même installation restent sur une ligne, sans notification.
+- `aur-guard dernier` affiche le dernier rapport hors cache, même après plusieurs appels de yay.
 - `aur-guard historique` affiche les 50 derniers contrôles. Les rapports et les recettes approuvées restent dans `~/.local/state/aur-guard/`.
-- Dans un dépôt Git AUR de yay, `aur-guard verifier` analyse sans compiler.
+- Dans un dépôt Git AUR de yay, `aur-guard verifier` affiche le rapport sans demander d’accord, sans compiler et sans autoriser une installation.
 - Un risque modéré nécessite la saisie de `AUTORISER` dans le terminal. Entrée annule. Un risque élevé ou un échec de vérification bloque l'appel. Les notifications nécessitent une session de bureau.
 - Un verdict faible reste valable 24 h à fichiers et mainteneur identiques. Une dérogation est limitée au même processus parent pendant une heure au plus. Un changement de recette impose une nouvelle analyse.
 - Pour désactiver, retirer uniquement la clé `makepkgbin` de `~/.config/yay/config.json`. Vérifier avec `yay -Pg`.

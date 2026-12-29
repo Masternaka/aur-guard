@@ -1,3 +1,4 @@
+import io
 import hashlib, random, struct, zlib
 import unittest, tempfile, subprocess, os, contextlib, json
 from unittest.mock import patch
@@ -24,9 +25,11 @@ class Guard(unittest.TestCase):
         self.ai=self.enterContext(patch.object(g,'analyze',return_value=('faible','ok')))
         self.owner=self.enterContext(patch.object(g,'maintainer',return_value='maintainer'))
         self.exec=self.enterContext(patch.object(os,'execv'))
+        self.session=self.enterContext(patch.object(g,'yay_session',return_value=['yay',1]))
         self.ask=self.enterContext(patch.object(g,'confirm',return_value=False))
-        for key in ('say','notify'):
-            self.enterContext(patch.object(g,key))
+        self.display=self.enterContext(patch.object(g,'show_summary'))
+        self.notification=self.enterContext(patch.object(g,'notify'))
+        self.enterContext(patch.object(g,'say'))
     def git(self,*args):
         subprocess.check_call(['git','-c','user.name=Test','-c','user.email=test@example.invalid',*args])
     def commit(self,body):
@@ -39,10 +42,12 @@ class Guard(unittest.TestCase):
         self.exec.assert_not_called()
         self.assertFalse(Path('SHOULD_NEVER_RUN').exists())
     def test_yay(self):
+        self.ask.return_value=True
         for args in [['--verifysource','--skippgpcheck','-f','-Cc'],['--nobuild','-f','-C'],['--packagelist'],['-f','--noconfirm','--noextract','--noprepare','--holdver']]:
             g.run(args)
             self.exec.assert_called_with('/usr/bin/makepkg',['makepkg',*args])
         self.ai.assert_called_once()
+        self.ask.assert_called_once_with('faible')
         self.commit('pkgname=demo\npkgver=2')
         g.run(['verifier'])
         self.assertIn('PKGBUILD',self.ai.call_args.args[0]['changements'])
@@ -95,12 +100,64 @@ class Guard(unittest.TestCase):
         self.commit('x'*80001)
         self.blocked()
         self.ai.assert_not_called()
+    def test_summary_and_cache(self):
+        g.run(['verifier'])
+        g.run(['verifier'])
+        self.assertEqual(self.display.call_count,2)
+        self.ask.assert_not_called()
+        self.notification.assert_called_once()
+        self.assertEqual(self.notification.call_args.args[1],'normal')
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            g.run(['dernier'])
+        self.assertIn('ANALYSE SEULE',out.getvalue())
+        self.assertIn('RISQUE FAIBLE',out.getvalue())
+        self.assertIn('ok',out.getvalue())
+        self.assertNotIn('Recette identique',out.getvalue())
+        self.assertNotIn('\x1b',out.getvalue())
+        self.exec.assert_not_called()
+    def test_full_report(self):
+        self.ai.return_value=('élevé','alerte '*100+'fin\x1b[31m')
+        self.blocked()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            g.run(['historique'])
+        self.assertIn('BLOQUÉ',out.getvalue())
+        self.assertIn('fin',out.getvalue())
+        self.assertNotIn('\x1b',out.getvalue())
+    def test_cancel_and_retry(self):
+        self.blocked()
+        self.blocked()
+        self.ask.assert_called_once_with('faible')
+        self.assertEqual(json.loads(g.LOG.read_text().splitlines()[-1])['decision'],'annulé')
+        self.session.return_value=['yay',2]
+        self.ask.return_value=True
+        g.run(['--noconfirm'])
+        self.exec.assert_called_once()
+        self.session.return_value=['yay',3]
+        self.ask.return_value=False
+        self.exec.reset_mock()
+        self.blocked()
+        self.assertEqual(self.ask.call_count,3)
+        self.ai.assert_called_once()
+    def test_verify_does_not_authorize(self):
+        g.run(['verifier'])
+        self.ask.assert_not_called()
+        self.blocked()
+        self.ask.assert_called_once_with('faible')
+    def test_change_at_prompt(self):
+        def change(level):
+            Path('PKGBUILD').write_text('changed')
+            return True
+        self.ask.side_effect=change
+        self.blocked()
+        self.assertFalse((g.STATE/'decisions/demo.json').exists())
     def test_high(self):
         self.ai.return_value=('élevé','alerte')
         self.blocked()
+        self.ask.assert_not_called()
     def test_medium(self):
         self.ai.return_value=('modéré','doute')
         self.blocked()
+        self.session.return_value=['yay',2]
         self.ask.return_value=True
         g.run(['--nobuild'])
         self.exec.assert_called_once()
@@ -134,3 +191,14 @@ class Guard(unittest.TestCase):
         self.owner.return_value='other'
         self.blocked()
         self.ask.assert_called_once()
+
+class Prompt(unittest.TestCase):
+    def test_answers(self):
+        for level,answer,expected in [('faible','o',True),('faible','Oui',True),
+                                      ('faible','non',False),('faible','',False),
+                                      ('modéré','oui',False),('modéré','AUTORISER',True)]:
+            with self.subTest(answer=answer), patch.object(g,'say'), patch('builtins.open',return_value=io.StringIO(answer+'\n')):
+                self.assertEqual(g.confirm(level),expected)
+    def test_no_terminal(self):
+        with patch('builtins.open',side_effect=OSError), self.assertRaises(ValueError):
+            g.confirm('faible')
