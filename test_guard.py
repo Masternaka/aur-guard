@@ -1,3 +1,4 @@
+import hashlib, random, struct, zlib
 import unittest, tempfile, subprocess, os, contextlib, json
 from unittest.mock import patch
 from pathlib import Path
@@ -45,6 +46,55 @@ class Guard(unittest.TestCase):
         self.commit('pkgname=demo\npkgver=2')
         g.run(['verifier'])
         self.assertIn('PKGBUILD',self.ai.call_args.args[0]['changements'])
+    @staticmethod
+    def png(seed=0):
+        def chunk(tag, body):
+            return struct.pack('>I',len(body))+tag+body+struct.pack('>I',zlib.crc32(tag+body))
+        rng=random.Random(seed)
+        header=struct.pack('>IIBBBBB',160,160,8,6,0,0,0)
+        rows=b''.join(b'\0'+rng.randbytes(640) for _ in range(160))
+        return (b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)
+                +chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b''))
+    def test_png_summary_and_change(self):
+        for seed in (0,1):
+            data=self.png(seed)
+            self.assertGreater(len(data),80000)
+            Path('icon.png').write_bytes(data)
+            self.commit('pkgname=demo')
+            g.run(['verifier'])
+            payload=self.ai.call_args.args[0]
+            summary=payload['fichiers']['icon.png']
+            self.assertIn(hashlib.sha256(data).hexdigest(),summary)
+            self.assertIn('160x160',summary)
+            self.assertLess(len(summary),200)
+        self.assertEqual(self.ai.call_count,2)
+        self.assertIn('icon.png',payload['changements'])
+    def test_invalid_assets(self):
+        data=self.png()
+        for name,body,mode in [('fake.png',b'#!/bin/sh',0o644),
+                               ('extra.png',data+b'x',0o644),
+                               ('truncated.png',data[:-1],0o644),
+                               ('exec.png',data,0o755),
+                               ('other.bin',b'binary\0',0o644)]:
+            with self.subTest(name=name):
+                path=Path(name)
+                path.write_bytes(body)
+                path.chmod(mode)
+                self.commit('pkgname=demo')
+                self.blocked()
+                path.unlink()
+        self.ai.assert_not_called()
+    def test_png_budget(self):
+        data=self.png()
+        for i in range(2*1024*1024//len(data)+1):
+            Path(f'{i}.png').write_bytes(data)
+        self.commit('pkgname=demo')
+        self.blocked()
+        self.ai.assert_not_called()
+    def test_text_budget(self):
+        self.commit('x'*80001)
+        self.blocked()
+        self.ai.assert_not_called()
     def test_high(self):
         self.ai.return_value=('élevé','alerte')
         self.blocked()

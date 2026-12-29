@@ -1,4 +1,5 @@
 #!/usr/bin/python3 -I
+import struct, zlib
 import difflib, fcntl, hashlib, json, os, re, signal, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.request import urlopen
@@ -45,13 +46,54 @@ def require(ok, reason):
 def git(*args):
     return subprocess.check_output(['/usr/bin/git','--no-pager',*args],stderr=subprocess.DEVNULL,timeout=10)
 
+def png_summary(path, data):
+    error = f'PNG invalide ou non pris en charge : {path}'
+    require(data.startswith(b'\x89PNG\r\n\x1a\n'), error)
+    pos = 8
+    compressed = bytearray()
+    metadata = 0
+    for index in range(1024):
+        require(pos+12 <= len(data), error)
+        size, tag = struct.unpack_from('>I4s', data, pos)
+        end = pos+8+size
+        require(end+4 <= len(data) and
+                zlib.crc32(data[pos+4:end]) == int.from_bytes(data[end:end+4], 'big'), error)
+        body = data[pos+8:end]
+        pos = end+4
+        if index == 0:
+            require(tag == b'IHDR' and size == 13, error)
+            w,h,depth,color,method,filters,interlace = struct.unpack('>IIBBBBB', body)
+            require(0 < w <= 2048 and 0 < h <= 2048 and depth == 8 and
+                    color in (0,2,4,6) and method == filters == interlace == 0, error)
+        elif tag == b'IDAT':
+            compressed.extend(body)
+        elif tag == b'IEND':
+            require(size == 0 and pos == len(data), error)
+            break
+        else:
+            metadata += size
+            require(not compressed and metadata <= 4096 and
+                    tag in (b'sRGB', b'gAMA', b'cHRM', b'pHYs', b'eXIf', b'iDOT', b'tRNS'), error)
+    else:
+        raise ValueError(error)
+    stride = 1 + w * {0:1, 2:3, 4:2, 6:4}[color]
+    expected = stride*h
+    stream = zlib.decompressobj()
+    try:
+        pixels = stream.decompress(compressed, expected+1)
+    except zlib.error:
+        raise ValueError(error) from None
+    require(stream.eof and not stream.unused_data and len(pixels) == expected and
+            all(f <= 4 for f in pixels[::stride]), error)
+    return f'PNG binaire (résumé uniquement) {w}x{h}, {len(data)} octets, SHA256={hashlib.sha256(data).hexdigest()}'
+
 def snapshot():
     name = Path.cwd().name
     require(NAME.fullmatch(name) and Path('.git').is_dir(), 'Dossier Git AUR requis')
     origin = git('remote','get-url','origin').decode().strip()
     require(origin == f'https://aur.archlinux.org/{name}.git', 'Origine AUR inattendue')
     files = {}
-    total = 0
+    total = png_total = 0
     for entry in git('ls-tree','-rz','HEAD').split(b'\0'):
         if not entry:
             continue
@@ -62,12 +104,24 @@ def snapshot():
                 not path.is_absolute() and '..' not in path.parts and
                 not any(p.is_symlink() for p in (path,*path.parents)), 'Lien ou fichier spécial refusé')
         st = path.stat()
-        total += st.st_size
-        require(stat.S_ISREG(st.st_mode) and total <= 80000, 'Recette trop volumineuse ou irrégulière')
-        data = path.read_bytes()
+        require(stat.S_ISREG(st.st_mode), f'Fichier irrégulier : {path}')
+        png = path.suffix.lower() == '.png'
+        if png:
+            require(mode == b'100644' and not st.st_mode & 0o111, f'PNG exécutable : {path}')
+            png_total += st.st_size
+            require(png_total <= 2*1024*1024, 'Images PNG trop volumineuses (2 Mio cumulés)')
+        else:
+            total += st.st_size
+            require(total <= 80000, 'Recette texte trop volumineuse (80 000 octets)')
+        with path.open('rb') as source:
+            data = source.read(st.st_size+1)
         digest = hashlib.sha1(b'blob %d\0'%len(data)+data).hexdigest()
-        require(digest == oid.decode() and b'\0' not in data, f'Fichier modifié ou binaire : {path}')
-        files[str(path)] = data.decode()
+        require(len(data) == st.st_size and digest == oid.decode(), f'Fichier modifié : {path}')
+        if png:
+            files[str(path)] = png_summary(path, data)
+        else:
+            require(b'\0' not in data, f'Fichier binaire : {path}')
+            files[str(path)] = data.decode()
     require('PKGBUILD' in files and '.SRCINFO' in files, 'Recette incomplète')
     require(re.search(r'^pkgbase\s*=\s*'+re.escape(name)+r'\s*$',files['.SRCINFO'],re.M), 'Base AUR incorrecte')
     for path in Path('.').glob('*.install'):
